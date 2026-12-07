@@ -1,0 +1,228 @@
+public class VehicleOrderTriggerhandler {
+
+    // Prevent the trigger from deducting stock again during Batch Apex
+    public static Boolean isBatchUpdatingOrders = false;
+
+
+    public static void handleTrigger(
+        List<Vehicle_Order__c> newOrders,
+        Map<Id, Vehicle_Order__c> oldOrders,
+        Boolean isBefore,
+        Boolean isAfter,
+        Boolean isInsert,
+        Boolean isUpdate
+    ) {
+
+        // Automatically assign Pending or Confirmed for new orders
+        if (isBefore && isInsert) {
+            assignOrderStatus(newOrders);
+        }
+
+        // Check stock when an existing order is changed to Confirmed
+        if (isBefore && isUpdate && !isBatchUpdatingOrders) {
+            checkStockBeforeConfirmation(newOrders, oldOrders);
+        }
+
+        // Deduct stock only when an order becomes Confirmed
+        if (isAfter && !isBatchUpdatingOrders) {
+            updateStockOnConfirmation(newOrders, oldOrders, isInsert);
+        }
+    }
+
+
+    // STEP 1: Assign status when a new order is created
+    private static void assignOrderStatus(
+        List<Vehicle_Order__c> orders
+    ) {
+
+        Set<Id> vehicleIds = new Set<Id>();
+
+        for (Vehicle_Order__c order : orders) {
+            if (order.Vehicle__c != null) {
+                vehicleIds.add(order.Vehicle__c);
+            }
+        }
+
+        if (vehicleIds.isEmpty()) {
+            return;
+        }
+
+        Map<Id, Vehicle__c> vehicleMap =
+            new Map<Id, Vehicle__c>([
+                SELECT Id, Stock_Quantity__c
+                FROM Vehicle__c
+                WHERE Id IN :vehicleIds
+                FOR UPDATE
+            ]);
+
+        Map<Id, Decimal> availableStock =
+            new Map<Id, Decimal>();
+
+        for (Vehicle__c vehicle : vehicleMap.values()) {
+            availableStock.put(
+                vehicle.Id,
+                vehicle.Stock_Quantity__c == null
+                    ? 0
+                    : vehicle.Stock_Quantity__c
+            );
+        }
+
+        for (Vehicle_Order__c order : orders) {
+
+            if (order.Vehicle__c == null) {
+                continue;
+            }
+
+            Decimal stock = availableStock.get(order.Vehicle__c);
+
+            if (stock != null && stock > 0) {
+
+                order.Status__c = 'Confirmed';
+                availableStock.put(
+                    order.Vehicle__c,
+                    stock - 1
+                );
+
+            } else {
+                order.Status__c = 'Pending';
+                
+            }
+        }
+    }
+
+
+    // STEP 2: Check stock before an existing order becomes Confirmed
+    private static void checkStockBeforeConfirmation(
+        List<Vehicle_Order__c> orders,
+        Map<Id, Vehicle_Order__c> oldOrders
+    ) {
+
+        Set<Id> vehicleIds = new Set<Id>();
+
+        for (Vehicle_Order__c order : orders) {
+
+            Vehicle_Order__c oldOrder = oldOrders.get(order.Id);
+
+            if (
+                order.Status__c == 'Confirmed' &&
+                oldOrder.Status__c != 'Confirmed' &&
+                order.Vehicle__c != null
+            ) {
+                vehicleIds.add(order.Vehicle__c);
+            }
+        }
+
+        if (vehicleIds.isEmpty()) {
+            return;
+        }
+
+        Map<Id, Vehicle__c> vehicleMap =
+            new Map<Id, Vehicle__c>([
+                SELECT Id, Stock_Quantity__c
+                FROM Vehicle__c
+                WHERE Id IN :vehicleIds
+                FOR UPDATE
+            ]);
+
+        Map<Id, Decimal> availableStock =
+            new Map<Id, Decimal>();
+
+        for (Vehicle__c vehicle : vehicleMap.values()) {
+            availableStock.put(
+                vehicle.Id,
+                vehicle.Stock_Quantity__c == null
+                    ? 0
+                    : vehicle.Stock_Quantity__c
+            );
+        }
+
+        for (Vehicle_Order__c order : orders) {
+
+            Vehicle_Order__c oldOrder = oldOrders.get(order.Id);
+
+            if (
+                order.Status__c == 'Confirmed' &&
+                oldOrder.Status__c != 'Confirmed' &&
+                order.Vehicle__c != null
+            ) {
+
+                Decimal stock = availableStock.get(order.Vehicle__c);
+
+                if (stock != null && stock > 0) {
+
+                    availableStock.put(
+                        order.Vehicle__c,
+                        stock - 1
+                    );
+
+                } else {
+                    order.Status__c = 'Pending';
+                }
+            }
+        }
+    }
+
+
+    // STEP 3: Deduct stock only once when status changes to Confirmed
+    private static void updateStockOnConfirmation(
+        List<Vehicle_Order__c> orders,
+        Map<Id, Vehicle_Order__c> oldOrders,
+        Boolean isInsert
+    ) {
+
+        Map<Id, Integer> vehicleOrderCount =
+            new Map<Id, Integer>();
+
+        for (Vehicle_Order__c order : orders) {
+
+            Boolean newlyConfirmed = false;
+
+            if (isInsert) {
+                newlyConfirmed = order.Status__c == 'Confirmed';
+            } else {
+                Vehicle_Order__c oldOrder = oldOrders.get(order.Id);
+
+                newlyConfirmed =
+                    order.Status__c == 'Confirmed' &&
+                    oldOrder.Status__c != 'Confirmed';
+            }
+
+            if (newlyConfirmed && order.Vehicle__c != null) {
+
+                Integer count = vehicleOrderCount.containsKey(order.Vehicle__c)
+                    ? vehicleOrderCount.get(order.Vehicle__c)
+                    : 0;
+
+                vehicleOrderCount.put(order.Vehicle__c, count + 1);
+            }
+        }
+
+        if (vehicleOrderCount.isEmpty()) {
+            return;
+        }
+
+        List<Vehicle__c> vehiclesToUpdate = new List<Vehicle__c>();
+
+        for (Vehicle__c vehicle : [
+            SELECT Id, Stock_Quantity__c
+            FROM Vehicle__c
+            WHERE Id IN :vehicleOrderCount.keySet()
+            FOR UPDATE
+        ]) {
+
+            Decimal stock = vehicle.Stock_Quantity__c == null
+                ? 0
+                : vehicle.Stock_Quantity__c;
+
+            Integer confirmedCount = vehicleOrderCount.get(vehicle.Id);
+
+            vehicle.Stock_Quantity__c = stock - confirmedCount;
+
+            vehiclesToUpdate.add(vehicle);
+        }
+
+        if (!vehiclesToUpdate.isEmpty()) {
+            update vehiclesToUpdate;
+        }
+    }
+}

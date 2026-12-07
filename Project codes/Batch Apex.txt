@@ -1,0 +1,124 @@
+global class VehicleOrderBatch implements Database.Batchable<sObject> {
+
+    // STEP 1: Get all Pending orders
+    global Database.QueryLocator start(Database.BatchableContext bc) {
+
+        return Database.getQueryLocator([
+            SELECT Id, Status__c, Vehicle__c
+            FROM Vehicle_Order__c
+            WHERE Status__c = 'Pending'
+            AND Vehicle__c != null
+        ]);
+    }
+
+
+    // STEP 2: Process Pending orders
+    global void execute(
+        Database.BatchableContext bc,
+        List<sObject> scope
+    ) {
+
+        List<Vehicle_Order__c> orderList =
+            new List<Vehicle_Order__c>();
+
+        for (sObject record : scope) {
+            orderList.add((Vehicle_Order__c)record);
+        }
+
+        Set<Id> vehicleIds = new Set<Id>();
+
+        for (Vehicle_Order__c order : orderList) {
+            vehicleIds.add(order.Vehicle__c);
+        }
+
+        Map<Id, Vehicle__c> vehicleMap =
+            new Map<Id, Vehicle__c>([
+                SELECT Id, Stock_Quantity__c
+                FROM Vehicle__c
+                WHERE Id IN :vehicleIds
+                FOR UPDATE
+            ]);
+
+        Map<Id, Decimal> availableStock =
+            new Map<Id, Decimal>();
+
+        for (Vehicle__c vehicle : vehicleMap.values()) {
+
+            availableStock.put(
+                vehicle.Id,
+                vehicle.Stock_Quantity__c == null
+                    ? 0
+                    : vehicle.Stock_Quantity__c
+            );
+        }
+
+        List<Vehicle_Order__c> ordersToUpdate =
+            new List<Vehicle_Order__c>();
+
+        // Confirm orders based on available stock
+        for (Vehicle_Order__c order : orderList) {
+
+            Decimal stock =
+                availableStock.get(order.Vehicle__c);
+
+            if (stock != null && stock > 0) {
+
+                order.Status__c = 'Confirmed';
+                availableStock.put(
+                    order.Vehicle__c,
+                    stock - 1
+                );
+
+                ordersToUpdate.add(order);
+            }
+        }
+
+        List<Vehicle__c> vehiclesToUpdate =
+            new List<Vehicle__c>();
+
+        // Prepare updated vehicle stock
+        for (Id vehicleId : vehicleMap.keySet()) {
+
+            Vehicle__c vehicle = vehicleMap.get(vehicleId);
+
+            Decimal remainingStock =
+                availableStock.get(vehicleId);
+
+            Decimal originalStock =
+                vehicle.Stock_Quantity__c == null
+                    ? 0
+                    : vehicle.Stock_Quantity__c;
+
+            if (originalStock != remainingStock) {
+
+                vehicle.Stock_Quantity__c = remainingStock;
+
+                vehiclesToUpdate.add(vehicle);
+            }
+        }
+
+        // Update vehicle stock
+        if (!vehiclesToUpdate.isEmpty()) {
+            update vehiclesToUpdate;
+        }
+
+        // Update order status without deducting stock twice
+        if (!ordersToUpdate.isEmpty()) {
+
+            VehicleOrderTriggerhandler.isBatchUpdatingOrders = true;
+
+            try {
+                update ordersToUpdate;
+            } finally {
+                VehicleOrderTriggerhandler.isBatchUpdatingOrders = false;
+            }
+        }
+    }
+
+
+    // STEP 3: Runs after batch completion
+    global void finish(Database.BatchableContext bc) {
+
+        System.debug('Vehicle order batch completed.');
+    }
+}
